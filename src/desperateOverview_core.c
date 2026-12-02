@@ -69,10 +69,11 @@ void desperateOverview_core_move_window(const char *addr, int wsid) {
     char ws[16];
     snprintf(ws, sizeof(ws), "%d", wsid);
 
+    /* Hyprland 0.57+: socket dispatch takes Lua (hl.dsp.*) */
     char cmd[256];
     snprintf(cmd, sizeof(cmd),
-             "dispatch movetoworkspacesilent %s,address:%s",
-             ws, addr_clean);
+             "dispatch hl.dsp.window.move({ window = \"address:%s\", workspace = \"%s\", follow = false })",
+             addr_clean, ws);
     desperateOverview_core_ipc_send_command(cmd);
 }
 
@@ -83,23 +84,37 @@ void desperateOverview_core_close_window(const char *addr) {
     snprintf(addr_clean, sizeof(addr_clean), "%s", addr);
     desperateOverview_core_sanitize_addr(addr_clean);
     char cmd[256];
-    snprintf(cmd, sizeof(cmd), "dispatch closewindow address:%s", addr_clean);
+    snprintf(cmd, sizeof(cmd), "dispatch hl.dsp.window.close({ window = \"address:%s\" })", addr_clean);
     desperateOverview_core_ipc_send_command(cmd);
+}
+
+/* Copy a workspace name for use inside a Lua "..." literal (drop quotes/backslashes). */
+static void core_lua_safe_name(char *dst, size_t dst_len, const char *src) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 1 < dst_len; ++i) {
+        if (src[i] != '"' && src[i] != '\\')
+            dst[j++] = src[i];
+    }
+    dst[j] = '\0';
 }
 
 void desperateOverview_core_switch_workspace(const char *name, int wsid) {
     char cmd[200];
+    char safe[128];
 
     if (name && strncmp(name, "special:", 8) == 0) {
-        snprintf(cmd, sizeof(cmd), "dispatch workspace %s", name);
+        core_lua_safe_name(safe, sizeof(safe), name);
+        snprintf(cmd, sizeof(cmd), "dispatch hl.dsp.focus({ workspace = \"%s\" })", safe);
     } else if (wsid != 0) {
-        snprintf(cmd, sizeof(cmd), "dispatch workspace %d", wsid);
+        snprintf(cmd, sizeof(cmd), "dispatch hl.dsp.focus({ workspace = %d })", wsid);
     } else if (name && *name) {
         int id = atoi(name);
-        if (id != 0)
-            snprintf(cmd, sizeof(cmd), "dispatch workspace %d", id);
-        else
-            snprintf(cmd, sizeof(cmd), "dispatch workspace %s", name);
+        if (id != 0) {
+            snprintf(cmd, sizeof(cmd), "dispatch hl.dsp.focus({ workspace = %d })", id);
+        } else {
+            core_lua_safe_name(safe, sizeof(safe), name);
+            snprintf(cmd, sizeof(cmd), "dispatch hl.dsp.focus({ workspace = \"%s\" })", safe);
+        }
     } else {
         return;
     }
