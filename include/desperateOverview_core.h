@@ -10,6 +10,7 @@ extern "C" {
 #define MAX_WS          32
 #define MAX_WINS_PER_WS 32
 #define CORE_WS_NAME_LEN 64
+#define MAX_MONITORS    8
 
 typedef struct {
     int  x, y, w, h;
@@ -24,7 +25,22 @@ typedef struct {
     int count;
     CoreWindow wins[MAX_WINS_PER_WS];
     char name[CORE_WS_NAME_LEN];
+    int  mon_id;      /* Hyprland monitor id the workspace lives on, -1 if unknown */
 } CoreWorkspace;
+
+/* One Hyprland output. width/height are physical (pre-transform), as
+ * reported by `hyprctl -j monitors`. */
+typedef struct {
+    int  id;
+    int  width;
+    int  height;
+    int  x;
+    int  y;
+    int  transform;
+    int  active_workspace;  /* workspace currently shown on this output */
+    bool focused;
+    char name[64];
+} CoreMonitor;
 
 typedef struct {
     int  mon_id;
@@ -38,6 +54,8 @@ typedef struct {
     int active_count;
     int active_list[MAX_WS];
     CoreWorkspace workspaces[MAX_WS];
+    int monitor_count;
+    CoreMonitor monitors[MAX_MONITORS];
 } CoreState;
 
 typedef void (*CoreRedrawCallback)(void *user_data);

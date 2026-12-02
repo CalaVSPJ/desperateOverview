@@ -38,6 +38,8 @@ static char g_mon_name[64]  = {0};
 static int  g_active_ws     = 1;
 
 static WorkspaceWindows g_ws[MAX_WS];
+static CoreMonitor      g_monitors[MAX_MONITORS];
+static int              g_monitor_count = 0;
 static int              g_active_list[MAX_WS];
 static int              g_active_count = 0;
 
@@ -89,6 +91,7 @@ static void clear_all_windows(void) {
             free_window(&W->wins[i]);
         W->count = 0;
         W->name[0] = '\0';
+        W->mon_id = -1;
     }
     memset(g_active_list, 0, sizeof(g_active_list));
     g_active_count = 0;
@@ -147,10 +150,54 @@ static void apply_monitor_entry(yyjson_val *entry) {
         g_strlcpy(g_mon_name, n, sizeof(g_mon_name));
 }
 
+/* Remember every output, not just the one the grid is shown on, so the UI
+ * can put a single-workspace panel on the others. */
+static void record_all_monitors(yyjson_val *root) {
+    g_monitor_count = 0;
+    yyjson_val *entry;
+    size_t idx, max;
+    yyjson_arr_foreach(root, idx, max, entry) {
+        if (g_monitor_count >= MAX_MONITORS)
+            break;
+        int w = desperateOverview_json_get_int(yyjson_obj_get(entry, "width"),  0);
+        int h = desperateOverview_json_get_int(yyjson_obj_get(entry, "height"), 0);
+        if (w <= 0 || h <= 0)
+            continue;
+        if (desperateOverview_json_is_true(yyjson_obj_get(entry, "disabled")))
+            continue;
+        CoreMonitor *m = &g_monitors[g_monitor_count];
+        memset(m, 0, sizeof(*m));
+        m->id        = desperateOverview_json_get_int(yyjson_obj_get(entry, "id"), -1);
+        m->width     = w;
+        m->height    = h;
+        m->x         = desperateOverview_json_get_int(yyjson_obj_get(entry, "x"), 0);
+        m->y         = desperateOverview_json_get_int(yyjson_obj_get(entry, "y"), 0);
+        m->transform = desperateOverview_json_get_int(yyjson_obj_get(entry, "transform"), 0);
+        m->focused   = desperateOverview_json_is_true(yyjson_obj_get(entry, "focused"));
+        yyjson_val *aws = yyjson_obj_get(entry, "activeWorkspace");
+        m->active_workspace = desperateOverview_json_get_int(aws ? yyjson_obj_get(aws, "id") : NULL, -1);
+        yyjson_val *name_v = yyjson_obj_get(entry, "name");
+        if (name_v && yyjson_is_str(name_v))
+            g_strlcpy(m->name, yyjson_get_str(name_v), sizeof(m->name));
+        g_monitor_count++;
+    }
+}
+
+/* True if `wsid` is the workspace currently shown on some output. */
+static bool workspace_is_visible_on_any_monitor(int wsid) {
+    for (int i = 0; i < g_monitor_count; ++i) {
+        if (g_monitors[i].active_workspace == wsid)
+            return true;
+    }
+    return false;
+}
+
 static void update_monitor_geometry_from_doc(yyjson_doc *doc, int cursor_x, int cursor_y) {
     yyjson_val *root = yyjson_doc_get_root(doc);
     if (!yyjson_is_arr(root))
         return;
+
+    record_all_monitors(root);
 
     CoreMonitorTargetMode mode;
     char target_name[64];
@@ -270,13 +317,16 @@ static void update_workspace_windows_from_doc(yyjson_doc *doc) {
         if (wsid <= 0 || wsid >= MAX_WS)
             continue;
 
+        /* Windows on the grid's monitor, plus whatever another monitor is
+         * currently showing (for the secondary-monitor panels). */
         int mon = desperateOverview_json_get_int(yyjson_obj_get(entry, "monitor"), -1);
-        if (mon != g_mon_id)
+        if (mon != g_mon_id && !workspace_is_visible_on_any_monitor(wsid))
             continue;
 
         WorkspaceWindows *W = &g_ws[wsid];
         if (W->count >= MAX_WINS_PER_WS)
             continue;
+        W->mon_id = mon;
 
         if (ws_obj) {
             yyjson_val *ws_name_val = yyjson_obj_get(ws_obj, "name");
@@ -501,10 +551,14 @@ void desperateOverview_core_copy_state(CoreState *out_state) {
         CoreWorkspace *dst_ws = &out_state->workspaces[wsid];
         WorkspaceWindows *src_ws = &g_ws[wsid];
         dst_ws->count = src_ws->count;
+        dst_ws->mon_id = src_ws->mon_id;
         g_strlcpy(dst_ws->name, src_ws->name, CORE_WS_NAME_LEN);
         for (int j = 0; j < src_ws->count; ++j)
             copy_window_to_core(&src_ws->wins[j], &dst_ws->wins[j]);
     }
+
+    out_state->monitor_count = g_monitor_count;
+    memcpy(out_state->monitors, g_monitors, sizeof(g_monitors));
 
     pthread_mutex_unlock(&g_state_lock);
 }

@@ -64,6 +64,12 @@ Behavioral keys include:
 - `monitor` – which Hyprland monitor the overlay tracks: `cursor` (default,
   follow the cursor), `focused` (Hyprland's focused output), or an explicit
   output name like `DP-1` / `eDP-1`.
+- `secondary_monitors` – `none` (default), `all`, or a comma-separated list of
+  output names. Each listed monitor other than the grid's gets its own panel
+  with one cell: the workspace it is currently showing. Drag windows between
+  that cell and the grid to move them across monitors; click it to focus it.
+  Pair with a fixed `monitor = <name>` so the grid always lands on the same
+  output whichever monitor you trigger it from.
 
 Layout keys (defaults match the prior hard-coded 3×3 / nine-workspace grid):
 

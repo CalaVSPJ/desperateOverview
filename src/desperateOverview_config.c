@@ -127,6 +127,7 @@ static void set_defaults(OverlayConfig *cfg) {
     apply_default_workspaces(cfg);
 
     g_strlcpy(cfg->monitor_target, "cursor", sizeof(cfg->monitor_target));
+    g_strlcpy(cfg->secondary_monitors, "none", sizeof(cfg->secondary_monitors));
 }
 
 /* Parse a comma- or space-separated list of workspace IDs. Returns the
@@ -284,6 +285,13 @@ static void load_from_file(const char *path, OverlayConfig *cfg) {
             g_strlcpy(cfg->monitor_target, start, sizeof(cfg->monitor_target));
     }
 
+    g_autofree gchar *secondary = g_key_file_get_string(kf, "behavior", "secondary_monitors", NULL);
+    if (secondary) {
+        g_strstrip(secondary);
+        if (*secondary)
+            g_strlcpy(cfg->secondary_monitors, secondary, sizeof(cfg->secondary_monitors));
+    }
+
     g_autofree gchar *ws_list = g_key_file_get_string(kf, "layout", "workspaces", NULL);
     if (ws_list && *ws_list) {
         int parsed[MAX_WS];
@@ -379,3 +387,22 @@ const OverlayConfig *config_get(void) {
     return &g_config;
 }
 
+
+gboolean config_secondary_monitor_enabled(const char *name) {
+    const char *v = g_config.secondary_monitors;
+    if (!name || !*name || !v[0] || g_ascii_strcasecmp(v, "none") == 0)
+        return FALSE;
+    if (g_ascii_strcasecmp(v, "all") == 0)
+        return TRUE;
+
+    gboolean found = FALSE;
+    gchar **parts = g_strsplit_set(v, ", \t", -1);
+    for (int i = 0; parts && parts[i]; ++i) {
+        if (parts[i][0] && strcmp(parts[i], name) == 0) {
+            found = TRUE;
+            break;
+        }
+    }
+    g_strfreev(parts);
+    return found;
+}

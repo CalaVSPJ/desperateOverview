@@ -13,39 +13,6 @@
  * window_border_width / close_button_radius_* / etc.). Read them through
  * config_get() at draw time so /config edits take effect on the next show. */
 
-GdkPixbuf *desperateOverview_ui_orient_pixbuf(GdkPixbuf *src) {
-    if (!src)
-        return NULL;
-
-    int t = g_mon_transform % 4;
-    if (t < 0)
-        t += 4;
-
-    if (t == 0)
-        return g_object_ref(src);
-
-    GdkPixbufRotation rotation = GDK_PIXBUF_ROTATE_NONE;
-    switch (t) {
-        case 1:
-            rotation = GDK_PIXBUF_ROTATE_CLOCKWISE;
-            break;
-        case 2:
-            rotation = GDK_PIXBUF_ROTATE_UPSIDEDOWN;
-            break;
-        case 3:
-            rotation = GDK_PIXBUF_ROTATE_COUNTERCLOCKWISE;
-            break;
-        default:
-            rotation = GDK_PIXBUF_ROTATE_NONE;
-            break;
-    }
-
-    GdkPixbuf *rotated = gdk_pixbuf_rotate_simple(src, rotation);
-    if (!rotated)
-        return g_object_ref(src);
-    return rotated;
-}
-
 static void draw_window_preview(cairo_t *cr,
                                 WindowInfo *win,
                                 GdkPixbuf *source,
@@ -88,8 +55,10 @@ static void draw_window_preview(cairo_t *cr,
     double ir = fmax(0.0, cfg->window_corner_radius - bw);
 
     if (iw > 0 && ih > 0) {
+        /* Toplevel-export captures arrive in the window's own (upright)
+         * orientation regardless of the monitor transform: no rotation. */
         if (source) {
-            GdkPixbuf *oriented = desperateOverview_ui_orient_pixbuf(source);
+            GdkPixbuf *oriented = g_object_ref(source);
             if (oriented) {
                 int tw = (int)ceil(iw);
                 int th = (int)ceil(ih);
@@ -278,6 +247,9 @@ gboolean desperateOverview_ui_draw_cell(GtkWidget *widget, cairo_t *cr, gpointer
     double ix = pad_sides;
     double iy = pad_top;
 
+    UiMonitorGeometry geo;
+    desperateOverview_ui_workspace_geometry(wsid, &geo);
+
     for (int i = 0; i < Wws->count; ++i) {
         WindowInfo *win = &Wws->wins[i];
         win->top_preview_valid = FALSE;
@@ -287,7 +259,7 @@ gboolean desperateOverview_ui_draw_cell(GtkWidget *widget, cairo_t *cr, gpointer
 
         OverviewRect norm;
         desperateOverview_geometry_window_to_normalized(
-            g_mon_width, g_mon_height, g_mon_off_x, g_mon_off_y, g_mon_transform,
+            geo.width, geo.height, geo.x, geo.y, geo.transform,
             win->x, win->y, win->w, win->h, &norm);
 
         double rx = ix + norm.x * inner_w;

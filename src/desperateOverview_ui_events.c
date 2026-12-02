@@ -4,6 +4,7 @@
 
 #include <math.h>
 #include <string.h>
+#include <stdlib.h>
 
 #include "desperateOverview_core.h"
 #include "desperateOverview_config.h"
@@ -137,7 +138,7 @@ static void set_drag_icon_from_window(GdkDragContext *context, WindowInfo *win) 
     GdkPixbuf *icon = NULL;
 
     if (win->thumb_pixbuf) {
-        GdkPixbuf *source = desperateOverview_ui_orient_pixbuf(win->thumb_pixbuf);
+        GdkPixbuf *source = g_object_ref(win->thumb_pixbuf);
         if (source) {
             int src_w = gdk_pixbuf_get_width(source);
             int src_h = gdk_pixbuf_get_height(source);
@@ -367,6 +368,93 @@ gboolean desperateOverview_ui_on_cell_drag_drop(GtkWidget *widget,
     return TRUE;
 }
 
+
+/* Keyboard navigation across monitors. Left/Right treat each grid row as
+ * a ring: [panels left of the grid, by x] [grid columns] [panels right of
+ * the grid, by x], wrapping at both ends. Panels are single cells, so they
+ * sit in every row's ring; when leaving a panel into the grid, the row
+ * last selected there is used. Without panels the plain grid logic runs. */
+static int g_last_grid_slot = -1;
+
+static int secondary_index_of(int wsid) {
+    for (int i = 0; i < g_secondary_count; ++i) {
+        if (g_secondary_windows[i] && g_secondary_ws[i] == wsid)
+            return i;
+    }
+    return -1;
+}
+
+static int compare_panel_x(const void *a, const void *b) {
+    int xa = g_secondary_x[*(const int *)a];
+    int xb = g_secondary_x[*(const int *)b];
+    return (xa > xb) - (xa < xb);
+}
+
+/* Resolve an arrow key against the ring of the current row.
+ * Returns a workspace id to select, 0 to let the grid handle the key,
+ * or -1 to swallow it. */
+static int cross_monitor_target(guint keyval, int rows, int cols) {
+    gboolean left  = keyval == GDK_KEY_Left  || keyval == GDK_KEY_KP_Left;
+    gboolean right = keyval == GDK_KEY_Right || keyval == GDK_KEY_KP_Right;
+    gboolean vert  = keyval == GDK_KEY_Up || keyval == GDK_KEY_KP_Up ||
+                     keyval == GDK_KEY_Down || keyval == GDK_KEY_KP_Down;
+
+    /* Panels ordered by monitor x; the left-of-grid ones come first. */
+    int panels[MAX_MONITORS];
+    int npanels = 0;
+    for (int i = 0; i < g_secondary_count; ++i) {
+        if (g_secondary_windows[i])
+            panels[npanels++] = i;
+    }
+    if (npanels == 0)
+        return 0;
+    qsort(panels, (size_t)npanels, sizeof(panels[0]), compare_panel_x);
+    int nleft = 0;
+    while (nleft < npanels && g_secondary_x[panels[nleft]] < g_mon_off_x)
+        nleft++;
+
+    int sec = secondary_index_of(g_active_workspace);
+    if (sec >= 0 && vert)
+        return -1;                          /* single cell: no rows */
+    if (!left && !right)
+        return 0;
+
+    /* Ring positions: 0..nleft-1 left panels, then cols grid columns,
+     * then the remaining panels. */
+    int n = npanels + cols;
+    int row, pos;
+    if (sec >= 0) {
+        row = g_last_grid_slot >= 0 ? g_last_grid_slot / cols : 0;
+        int k = 0;
+        while (panels[k] != sec)
+            k++;
+        pos = k < nleft ? k : k + cols;
+    } else {
+        int slot = config_workspace_slot(g_active_workspace);
+        if (slot < 0)
+            slot = 0;
+        row = slot / cols;
+        pos = nleft + slot % cols;
+    }
+    if (row >= rows)
+        row = 0;
+
+    int dir = left ? -1 : +1;
+    for (int step = 1; step < n; ++step) {
+        int p = ((pos + dir * step) % n + n) % n;
+        if (p < nleft || p >= nleft + cols) {
+            int k = p < nleft ? p : p - cols;
+            if (sec < 0)
+                g_last_grid_slot = row * cols + (pos - nleft);
+            return g_secondary_ws[panels[k]];
+        }
+        int ws = config_workspace_at_slot(row * cols + (p - nleft));
+        if (ws > 0)
+            return ws;                      /* unpopulated slots are skipped */
+    }
+    return -1;
+}
+
 gboolean desperateOverview_ui_on_key(GtkWidget *widget, GdkEventKey *event, gpointer data) {
     (void)widget; (void)data;
 
@@ -376,7 +464,8 @@ gboolean desperateOverview_ui_on_key(GtkWidget *widget, GdkEventKey *event, gpoi
     }
 
     if (event->keyval == GDK_KEY_Return || event->keyval == GDK_KEY_KP_Enter) {
-        if (config_workspace_slot(g_active_workspace) >= 0) {
+        if (config_workspace_slot(g_active_workspace) >= 0 ||
+            secondary_index_of(g_active_workspace) >= 0) {
             close_overlay();
             desperateOverview_core_switch_workspace(
                 desperateOverview_ui_workspace_display_name(g_active_workspace),
@@ -393,8 +482,14 @@ gboolean desperateOverview_ui_on_key(GtkWidget *widget, GdkEventKey *event, gpoi
 
     int target_ws = -1;
 
-    /* 1..9 jump keys map to the first nine configured slots. */
-    if (event->keyval >= GDK_KEY_1 && event->keyval <= GDK_KEY_9) {
+    /* Arrow keys that cross between the grid and a secondary panel. */
+    int cross = cross_monitor_target(event->keyval, rows, cols);
+    if (cross < 0)
+        return TRUE;          /* swallowed: nowhere to go from here */
+    if (cross > 0) {
+        target_ws = cross;
+    } else if (event->keyval >= GDK_KEY_1 && event->keyval <= GDK_KEY_9) {
+        /* 1..9 jump keys map to the first nine configured slots. */
         int slot = (int)(event->keyval - GDK_KEY_1);
         target_ws = config_workspace_at_slot(slot);
     } else {

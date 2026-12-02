@@ -6,8 +6,6 @@
 
 #include "desperateOverview_types.h"
 
-GdkPixbuf *desperateOverview_ui_orient_pixbuf(GdkPixbuf *src);
-
 void desperateOverview_ui_cache_window_preview(WindowInfo *win,
                                                double rx,
                                                double ry,

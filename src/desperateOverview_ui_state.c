@@ -19,6 +19,14 @@ WorkspaceWindows g_ws[MAX_WS];
 int    g_active_list[MAX_WS];
 int    g_active_count = 0;
 
+CoreMonitor g_monitors[MAX_MONITORS];
+int    g_monitor_count = 0;
+
+GtkWidget *g_secondary_windows[MAX_MONITORS];
+int    g_secondary_count = 0;
+int    g_secondary_ws[MAX_MONITORS];
+int    g_secondary_x[MAX_MONITORS];
+
 GtkWidget *g_cells[MAX_WS];
 GtkWidget *g_overlay_window = NULL;
 GtkWidget *g_root_overlay = NULL;
@@ -58,12 +66,47 @@ int desperateOverview_ui_get_effective_mon_height(void) {
 }
 
 void desperateOverview_ui_queue_cells_redraw(void) {
-    for (int wsid = 1; wsid <= 9; ++wsid) {
+    for (int wsid = 1; wsid < MAX_WS; ++wsid) {
         if (g_cells[wsid])
             gtk_widget_queue_draw(g_cells[wsid]);
     }
     if (g_overlay_window)
         gtk_widget_queue_draw(g_overlay_window);
+    for (int i = 0; i < g_secondary_count; ++i) {
+        if (g_secondary_windows[i])
+            gtk_widget_queue_draw(g_secondary_windows[i]);
+    }
+}
+
+void desperateOverview_ui_workspace_geometry(int wsid, UiMonitorGeometry *out) {
+    if (!out)
+        return;
+    out->width     = g_mon_width;
+    out->height    = g_mon_height;
+    out->x         = g_mon_off_x;
+    out->y         = g_mon_off_y;
+    out->transform = g_mon_transform;
+    if (wsid <= 0 || wsid >= MAX_WS)
+        return;
+
+    /* Prefer the monitor the workspace's windows report; for an empty
+     * workspace, the monitor that is currently showing it. */
+    int mon_id = g_ws[wsid].mon_id;
+    const CoreMonitor *m = NULL;
+    for (int i = 0; i < g_monitor_count; ++i) {
+        if (mon_id >= 0 ? g_monitors[i].id == mon_id
+                        : g_monitors[i].active_workspace == wsid) {
+            m = &g_monitors[i];
+            break;
+        }
+    }
+    if (!m)
+        return;
+    out->width     = m->width;
+    out->height    = m->height;
+    out->x         = m->x;
+    out->y         = m->y;
+    out->transform = m->transform;
 }
 
 const char *desperateOverview_ui_workspace_display_name(int wsid) {

@@ -31,13 +31,15 @@ static void *core_refresh_bg_thread(void *data);
 static gboolean on_overlay_window_button_press(GtkWidget *widget, GdkEventButton *event, gpointer data);
 static gboolean point_inside_widget(GtkWidget *target, GtkWidget *relative_to, double px, double py);
 static GtkWidget *build_overlay_window(void);
+static void build_secondary_windows(void);
+static void destroy_secondary_windows(void);
 void close_overlay(void);
 static void on_overlay_destroy(GtkWidget *widget, gpointer data);
 static gboolean show_overlay_idle(gpointer data);
 static gboolean hide_overlay_idle(gpointer data);
 static gboolean gtk_quit_idle(gpointer data);
-static GdkMonitor *match_monitor_for_window(GtkWidget *window);
-static void configure_layer_shell(GtkWindow *window);
+static GdkMonitor *match_monitor(int x, int y, int eff_w, int eff_h);
+static void configure_layer_shell(GtkWindow *window, GdkMonitor *monitor, gboolean keyboard);
 static void handle_live_preview_ready(WindowInfo *win, GdkPixbuf *pixbuf, gpointer user_data);
 
 static gboolean g_exit_on_hide = FALSE;
@@ -98,6 +100,7 @@ static void clear_ui_state(void) {
         }
         W->count = 0;
         W->name[0] = '\0';
+        W->mon_id = -1;
     }
     g_active_count = 0;
     memset(g_active_list, 0, sizeof(g_active_list));
@@ -118,6 +121,8 @@ static void copy_core_state_to_ui(gboolean decode_thumbs) {
     g_mon_off_y    = snapshot.mon_off_y;
     g_mon_transform = snapshot.mon_transform;
     g_active_workspace = snapshot.active_workspace;
+    g_monitor_count = snapshot.monitor_count;
+    memcpy(g_monitors, snapshot.monitors, sizeof(g_monitors));
     g_active_count = snapshot.active_count;
     memcpy(g_active_list, snapshot.active_list, sizeof(g_active_list));
     gboolean cache_active = decode_thumbs;
@@ -127,6 +132,7 @@ static void copy_core_state_to_ui(gboolean decode_thumbs) {
         CoreWorkspace *src_ws = &snapshot.workspaces[wsid];
         WorkspaceWindows *dst_ws = &g_ws[wsid];
         dst_ws->count = src_ws->count;
+        dst_ws->mon_id = src_ws->mon_id;
         g_strlcpy(dst_ws->name, src_ws->name, CORE_WS_NAME_LEN);
         for (int j = 0; j < src_ws->count; ++j) {
             CoreWindow *src = &src_ws->wins[j];
@@ -225,7 +231,10 @@ static gboolean on_overlay_window_button_press(GtkWidget *widget, GdkEventButton
     if (event->button != GDK_BUTTON_PRIMARY)
         return FALSE;
 
-    gboolean inside = point_inside_widget(g_overlay_content, widget, event->x, event->y);
+    /* Each overlay surface (grid or secondary panel) records its content
+     * widget; a click anywhere else on that surface dismisses the overlay. */
+    GtkWidget *content = g_object_get_data(G_OBJECT(widget), "desp-content");
+    gboolean inside = point_inside_widget(content, widget, event->x, event->y);
     if (!inside) {
         close_overlay();
         return TRUE;
@@ -255,6 +264,7 @@ static gboolean show_overlay_idle(gpointer data) {
     copy_core_state_to_ui(TRUE);
     reset_interaction_state();
     g_overlay_window = build_overlay_window();
+    build_secondary_windows();
     g_overlay_visible = TRUE;
     if (desperateOverview_core_state_needs_refresh()) {
         GThread *rt = g_thread_try_new("core-refresh", core_refresh_bg_thread, NULL, NULL);
@@ -313,26 +323,44 @@ void desperateOverview_ui_core_redraw_callback(void *user_data) {
     g_mutex_unlock(&g_redraw_lock);
 }
 
+static void set_all_overlay_opacity(double op) {
+    if (g_overlay_window)
+        gtk_widget_set_opacity(g_overlay_window, op);
+    for (int i = 0; i < g_secondary_count; ++i) {
+        if (g_secondary_windows[i])
+            gtk_widget_set_opacity(g_secondary_windows[i], op);
+    }
+}
+
+/* Fades the grid and every secondary panel in lockstep, driven by the
+ * grid window's opacity. */
 static gboolean fade_in_cb(gpointer data) {
-    GtkWidget *window = GTK_WIDGET(data);
-    if (!GTK_IS_WIDGET(window)) {
+    (void)data;
+    if (!g_overlay_window || !GTK_IS_WIDGET(g_overlay_window)) {
         g_fade_source_id = 0;
         return FALSE;
     }
-    double op = gtk_widget_get_opacity(window);
+    double op = gtk_widget_get_opacity(g_overlay_window);
     const OverlayConfig *cfg = config_get();
     double step = (cfg && cfg->fade_step > 0.0) ? cfg->fade_step : 0.08;
     op += step;
     if (op >= 1.0) {
-        gtk_widget_set_opacity(window, 1.0);
+        set_all_overlay_opacity(1.0);
         g_fade_source_id = 0;
         return FALSE;
     }
-    gtk_widget_set_opacity(window, op);
+    set_all_overlay_opacity(op);
     return TRUE;
 }
 
-static GtkWidget *build_overlay_window(void) {
+/* Shared surface setup: transparent layer-shell window with the dimmed
+ * background and a vertical box for content. Returns the window and the
+ * box via *root_box_out. */
+static GtkWidget *create_overlay_surface(GdkMonitor *monitor,
+                                         gboolean keyboard,
+                                         int height_hint,
+                                         GtkWidget **root_overlay_out,
+                                         GtkWidget **root_box_out) {
     GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_widget_set_name(window, "desperateOverview-overlay");
     GdkScreen *screen = gtk_widget_get_screen(window);
@@ -340,20 +368,19 @@ static GtkWidget *build_overlay_window(void) {
     if (rgba_visual)
         gtk_widget_set_visual(window, rgba_visual);
     gtk_widget_set_app_paintable(window, TRUE);
-    configure_layer_shell(GTK_WINDOW(window));
+    configure_layer_shell(GTK_WINDOW(window), monitor, keyboard);
     gtk_widget_add_events(window, GDK_KEY_PRESS_MASK | GDK_BUTTON_PRESS_MASK);
     gtk_widget_set_can_focus(window, TRUE);
-    gtk_widget_grab_focus(window);
+    if (keyboard)
+        gtk_widget_grab_focus(window);
     g_signal_connect(window, "key-press-event", G_CALLBACK(desperateOverview_ui_on_key), NULL);
     g_signal_connect(window, "button-press-event",
                      G_CALLBACK(on_overlay_window_button_press), NULL);
 
-    gtk_widget_set_size_request(window, -1,
-                                g_mon_height > 0 ? g_mon_height : 600);
+    gtk_widget_set_size_request(window, -1, height_hint > 0 ? height_hint : 600);
 
     GtkWidget *root_overlay = gtk_overlay_new();
     gtk_container_add(GTK_CONTAINER(window), root_overlay);
-    g_root_overlay = root_overlay;
 
     GtkWidget *bg = gtk_drawing_area_new();
     gtk_widget_set_hexpand(bg, TRUE);
@@ -363,19 +390,104 @@ static GtkWidget *build_overlay_window(void) {
 
     GtkWidget *root_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_overlay_add_overlay(GTK_OVERLAY(root_overlay), root_box);
-    g_root_box = root_box;
 
-    desperateOverview_ui_build_overlay_content(root_box);
+    if (root_overlay_out)
+        *root_overlay_out = root_overlay;
+    if (root_box_out)
+        *root_box_out = root_box;
+    return window;
+}
+
+static void present_overlay_surface(GtkWidget *window) {
     gtk_widget_set_opacity(window, 0.0);
     gtk_widget_show_all(window);
     gtk_window_present(GTK_WINDOW(window));
+}
+
+static GtkWidget *build_overlay_window(void) {
+    GdkMonitor *monitor = match_monitor(g_mon_off_x, g_mon_off_y,
+                                        desperateOverview_ui_get_effective_mon_width(),
+                                        desperateOverview_ui_get_effective_mon_height());
+
+    GtkWidget *root_overlay = NULL;
+    GtkWidget *root_box = NULL;
+    GtkWidget *window = create_overlay_surface(monitor, TRUE,
+                                               g_mon_height > 0 ? g_mon_height : 600,
+                                               &root_overlay, &root_box);
+    g_root_overlay = root_overlay;
+    g_root_box = root_box;
+
+    desperateOverview_ui_build_overlay_content(root_box);
+    g_object_set_data(G_OBJECT(window), "desp-content", g_overlay_content);
+
+    present_overlay_surface(window);
     g_signal_connect(window, "destroy", G_CALLBACK(on_overlay_destroy), NULL);
     if (g_fade_source_id) {
         g_source_remove(g_fade_source_id);
         g_fade_source_id = 0;
     }
-    g_fade_source_id = g_timeout_add(16, fade_in_cb, window);
+    g_fade_source_id = g_timeout_add(16, fade_in_cb, NULL);
     return window;
+}
+
+static void on_secondary_destroy(GtkWidget *widget, gpointer data) {
+    (void)data;
+    for (int i = 0; i < g_secondary_count; ++i) {
+        if (g_secondary_windows[i] == widget)
+            g_secondary_windows[i] = NULL;
+    }
+}
+
+/* One single-cell panel per enabled non-grid monitor, showing the workspace
+ * that monitor currently displays. The cell uses the same handlers as the
+ * grid, so windows can be dragged between the two in either direction. */
+static void build_secondary_windows(void) {
+    destroy_secondary_windows();
+    if (!g_overlay_window)
+        return;
+
+    for (int i = 0; i < g_monitor_count && g_secondary_count < MAX_MONITORS; ++i) {
+        const CoreMonitor *m = &g_monitors[i];
+        if (m->id == g_mon_id)
+            continue;
+        if (!config_secondary_monitor_enabled(m->name))
+            continue;
+        int wsid = m->active_workspace;
+        if (wsid <= 0 || wsid >= MAX_WS)
+            continue;  /* special/named workspaces have no cell */
+        if (g_cells[wsid])
+            continue;  /* already a cell in the grid */
+
+        gboolean rotated = (m->transform % 2) != 0;
+        int eff_w = rotated ? m->height : m->width;
+        int eff_h = rotated ? m->width  : m->height;
+        GdkMonitor *gmon = match_monitor(m->x, m->y, eff_w, eff_h);
+        if (!gmon) {
+            g_warning("desperateOverview: no GDK monitor matches %s; skipping its panel", m->name);
+            continue;
+        }
+
+        GtkWidget *root_box = NULL;
+        GtkWidget *window = create_overlay_surface(gmon, FALSE, eff_h, NULL, &root_box);
+        GtkWidget *cell = desperateOverview_ui_build_single_cell_content(root_box, wsid);
+        g_object_set_data(G_OBJECT(window), "desp-content", cell);
+        g_signal_connect(window, "destroy", G_CALLBACK(on_secondary_destroy), NULL);
+        g_secondary_ws[g_secondary_count] = wsid;
+        g_secondary_x[g_secondary_count] = m->x;
+        g_secondary_windows[g_secondary_count++] = window;
+        present_overlay_surface(window);
+    }
+}
+
+static void destroy_secondary_windows(void) {
+    int n = g_secondary_count;
+    g_secondary_count = 0;
+    for (int i = 0; i < n; ++i) {
+        GtkWidget *w = g_secondary_windows[i];
+        g_secondary_windows[i] = NULL;
+        if (w)
+            gtk_widget_destroy(w);
+    }
 }
 
 void close_overlay(void) {
@@ -394,6 +506,10 @@ void close_overlay(void) {
         g_fade_source_id = 0;
     }
 
+    for (int wsid = 0; wsid < MAX_WS; ++wsid)
+        g_cells[wsid] = NULL;
+    destroy_secondary_windows();
+
     GtkWidget *window = g_overlay_window;
     g_overlay_window = NULL;
     g_overlay_visible = FALSE;
@@ -411,13 +527,13 @@ static void on_overlay_destroy(GtkWidget *widget, gpointer data) {
     g_root_overlay = NULL;
 }
 
-static GdkMonitor *match_monitor_for_window(GtkWidget *window) {
-    GdkDisplay *display = gtk_widget_get_display(window);
+/* Find the GDK monitor with the given logical geometry. Returns NULL when
+ * nothing matches; callers decide whether to fall back. */
+static GdkMonitor *match_monitor(int x, int y, int eff_w, int eff_h) {
+    GdkDisplay *display = gdk_display_get_default();
     if (!display)
         return NULL;
 
-    int eff_w = desperateOverview_ui_get_effective_mon_width();
-    int eff_h = desperateOverview_ui_get_effective_mon_height();
     int monitors = gdk_display_get_n_monitors(display);
     for (int i = 0; i < monitors; ++i) {
         GdkMonitor *monitor = gdk_display_get_monitor(display, i);
@@ -425,18 +541,15 @@ static GdkMonitor *match_monitor_for_window(GtkWidget *window) {
             continue;
         GdkRectangle rect;
         gdk_monitor_get_geometry(monitor, &rect);
-        if (rect.x == g_mon_off_x &&
-            rect.y == g_mon_off_y &&
-            rect.width == eff_w &&
-            rect.height == eff_h) {
+        if (rect.x == x && rect.y == y &&
+            rect.width == eff_w && rect.height == eff_h) {
             return monitor;
         }
     }
-
-    return gdk_display_get_primary_monitor(display);
+    return NULL;
 }
 
-static void configure_layer_shell(GtkWindow *window) {
+static void configure_layer_shell(GtkWindow *window, GdkMonitor *monitor, gboolean keyboard) {
     gtk_layer_init_for_window(window);
     gtk_layer_set_layer(window, GTK_LAYER_SHELL_LAYER_OVERLAY);
     gtk_layer_set_namespace(window, G_LAYER_NAMESPACE);
@@ -445,9 +558,11 @@ static void configure_layer_shell(GtkWindow *window) {
     gtk_layer_set_anchor(window, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
     gtk_layer_set_anchor(window, GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
     gtk_layer_set_exclusive_zone(window, -1);
-    gtk_layer_set_keyboard_interactivity(window, TRUE);
+    /* Only the grid takes the keyboard; secondary panels are pointer-only. */
+    gtk_layer_set_keyboard_interactivity(window, keyboard);
 
-    GdkMonitor *monitor = match_monitor_for_window(GTK_WIDGET(window));
+    if (!monitor)
+        monitor = gdk_display_get_primary_monitor(gtk_widget_get_display(GTK_WIDGET(window)));
     if (monitor)
         gtk_layer_set_monitor(window, monitor);
 }

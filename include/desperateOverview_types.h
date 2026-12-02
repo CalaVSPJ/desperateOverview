@@ -28,6 +28,7 @@ typedef struct {
     int count;
     WindowInfo wins[MAX_WINS_PER_WS];
     char name[CORE_WS_NAME_LEN];
+    int  mon_id;      /* Hyprland monitor id, -1 if unknown */
 } WorkspaceWindows;
 
 #endif /* DESPERATEOVERVIEW_TYPES_H */

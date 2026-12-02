@@ -45,6 +45,13 @@ typedef struct {
      *   - "focused" (always use Hyprland's focused monitor)
      *   - "<name>"  (a specific output name like "DP-1" or "eDP-1") */
     char    monitor_target[64];
+
+    /* Which other monitors get a single-workspace panel showing their
+     * currently visible workspace (drag targets for moving windows across):
+     *   - "none" (default)
+     *   - "all"
+     *   - comma-separated output names, e.g. "DP-4,HDMI-A-1" */
+    char    secondary_monitors[256];
 } OverlayConfig;
 
 void config_init(const char *override_path);
@@ -59,6 +66,10 @@ int config_workspace_slot(int wsid);
 /* Returns the workspace id at the given grid slot, or 0 if the slot is
  * out of range or unpopulated. */
 int config_workspace_at_slot(int slot);
+
+/* True if the output `name` should get a secondary panel according to
+ * the `secondary_monitors` key. */
+gboolean config_secondary_monitor_enabled(const char *name);
 
 #endif /* DESPERATEOVERVIEW_CONFIG_H */
 
